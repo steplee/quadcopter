@@ -43,11 +43,9 @@ fn simulate(
 
 fn replay(input: &Path, output: &Path, initial_yaw: Option<f32>, control: bool) -> Result<()> {
     let mut reader = Reader::new(BufReader::new(File::open(input)?))?;
-    let heading = initial_yaw
-        .or(reader.header.initial_yaw_rad)
-        .ok_or("supply --yaw-deg for a recording without an initial heading")?;
+    let heading = initial_yaw.or(reader.header.initial_yaw_rad);
     let mut config = reader.header.clone();
-    config.initial_yaw_rad = Some(heading);
+    config.initial_yaw_rad = heading;
     let mut pipeline = Pipeline::new(&config, control)?;
     reader.header.replay = Some(ReplaySettings {
         initial_yaw_rad: heading,

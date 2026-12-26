@@ -366,6 +366,7 @@ fn configured_windy_flight_replays_with_its_recorded_controller() {
             simulation: config,
             controller: controller.clone(),
             mission: mission.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -455,4 +456,76 @@ fn gps_adds_independent_gaussian_and_uniform_noise() {
         .remove("gps_uniform_half_width_m");
     let legacy: SimConfig = serde_json::from_value(legacy).unwrap();
     assert_eq!(legacy.gps_uniform_half_width_m, Vec3::zeros());
+}
+
+#[test]
+fn configured_ground_speed_limits_diagonal_target_and_commands_braking() {
+    use quadcopter::{
+        controller::{Controller, ControllerSettings},
+        telemetry::{Estimate, Setpoint},
+    };
+
+    let settings = ControllerSettings {
+        max_ground_speed_m_s: Some(1.),
+        acceleration_time_constant_s: 0.,
+        ..Default::default()
+    };
+    let airframe = Project::default().airframe().unwrap();
+    let mut limited = Controller::with_settings(airframe.clone(), settings.clone()).unwrap();
+    let mut legacy = Controller::with_settings(
+        airframe.clone(),
+        ControllerSettings {
+            max_ground_speed_m_s: None,
+            ..settings
+        },
+    )
+    .unwrap();
+    let mut estimate = Estimate {
+        state: State {
+            velocity_m_s: Vec3::new(1., 1., 0.) / 2_f32.sqrt(),
+            ..Default::default()
+        },
+        position_std_m: Vec3::zeros(),
+        velocity_std_m_s: Vec3::zeros(),
+        attitude_error_std_rad: Vec3::zeros(),
+        yaw_std_rad: 0.,
+        gyro_bias_rad_s: Vec3::zeros(),
+        accel_bias_m_s2: Vec3::zeros(),
+        health: Health::Tracking,
+        magnetic_heading_aiding: false,
+    };
+    let target = Setpoint {
+        position_m: Vec3::new(100., 100., 0.),
+        yaw_rad: 0.,
+    };
+    let output = limited
+        .step(0, Some(&estimate), Some(&target))
+        .unwrap()
+        .unwrap();
+    let trim = limited.hover_trim().unwrap();
+    assert!(
+        output
+            .rotor_thrust_fraction
+            .iter()
+            .zip(trim)
+            .all(|(motor, hover)| (motor - hover).abs() < 1e-5)
+    );
+    let unrestricted = legacy
+        .step(0, Some(&estimate), Some(&target))
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        unrestricted.rotor_thrust_fraction,
+        output.rotor_thrust_fraction
+    );
+    estimate.state.velocity_m_s *= 1.8;
+    let braking = limited
+        .step(10_000, Some(&estimate), Some(&target))
+        .unwrap()
+        .unwrap();
+    let mut torque = Vec3::zeros();
+    for (index, motor) in braking.rotor_thrust_fraction.into_iter().enumerate() {
+        torque += airframe.torque_per_newton(index) * motor * airframe.motors[index].max_thrust_n;
+    }
+    assert!(torque.x > 0. && torque.y < 0.);
 }

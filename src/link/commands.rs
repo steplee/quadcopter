@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, magnetometer::CALIBRATION_TIMEOUT_US};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -38,6 +38,9 @@ pub enum Rejection {
     LaunchNotReady,
     LaunchOutsideGeofence,
     LaunchCancelled,
+    CalibrationRequiresMotorsOff,
+    CalibrationInProgress,
+    CalibrationTimedOut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,8 +137,13 @@ impl CommandClient {
             session: self.session,
             sequence: self.next_sequence,
         };
+        let operation_us = match command {
+            Command::CalibrateMagnetometer => CALIBRATION_TIMEOUT_US,
+            _ => 0,
+        };
         let deadline_us = now_us
             .checked_add(self.policy.timeout_us)
+            .and_then(|deadline| deadline.checked_add(operation_us))
             .ok_or("command deadline overflow")?;
         self.next_sequence = self
             .next_sequence

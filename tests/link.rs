@@ -512,6 +512,7 @@ fn stationary_frame(t_us: u64) -> Frame {
     Frame {
         t_us,
         imu: Some(Imu {
+            magnetometer_ut: None,
             gyro_rad_s: Vec3::zeros(),
             accel_m_s2: Vec3::z() * GRAVITY,
         }),
@@ -532,10 +533,6 @@ fn gps_fusion_commands_leave_raw_safety_and_telemetry_intact() {
             .status
     };
 
-    assert_eq!(
-        apply(&mut runtime, &mut link, 0, Command::CalibrateMagnetometer),
-        ReceiptStatus::Finished(CommandOutcome::Rejected(Rejection::Unsupported))
-    );
     assert_eq!(
         apply(
             &mut runtime,
@@ -608,7 +605,12 @@ fn gps_fusion_commands_leave_raw_safety_and_telemetry_intact() {
         let float_count = match message.payload {
             TelemetryPayload::Sensors { .. } => 10,
             TelemetryPayload::Estimate(_) => 29,
-            TelemetryPayload::Event(_) | TelemetryPayload::Status(_) => 0,
+            TelemetryPayload::MagnetometerCalibration(
+                quadcopter::magnetometer::CalibrationStatus::Calibrated(calibration),
+            ) => 6 + 3 * usize::from(calibration.cross_axis != Vec3::zeros()),
+            TelemetryPayload::Event(_)
+            | TelemetryPayload::Status(_)
+            | TelemetryPayload::MagnetometerCalibration(_) => 0,
         };
         assert_eq!(wide.len() - bytes.len(), 4 * float_count);
         assert_eq!(rmp_serde::from_slice::<Telemetry>(&wide).unwrap(), message);
@@ -645,4 +647,126 @@ fn bad_sensor_data_on_touchdown_cannot_leave_motors_armed() {
     let output = runtime.step(&mut stationary_frame(530_000), false).unwrap();
     assert!(output.motors_inhibited);
     assert_eq!(output.control.unwrap().rotor_thrust_fraction, [0.; 4]);
+}
+
+#[test]
+fn calibration_reports_to_all_clients_and_retries_receipts_for_the_issuer() {
+    use quadcopter::magnetometer::{CalibrationStatus, MagneticField};
+
+    let header = mission_header();
+    let mut runtime = MissionRuntime::new(&header).unwrap();
+    let mut replay = Pipeline::new(&header, true).unwrap();
+    let mut link = FlightLink::new(SESSION);
+    assert!(link.register_session(SESSION + 1));
+    assert!(!link.register_session(SESSION + 1));
+    let mut ground = CommandClient::new(SESSION, RetryPolicy::default()).unwrap();
+    let mut onboard = CommandClient::new(SESSION + 1, RetryPolicy::default()).unwrap();
+    let calibration_id = ground.submit(Command::CalibrateMagnetometer, 0).unwrap();
+    let request = next_request(&mut ground, 0);
+    let pending = link.receive(&mut runtime, request).unwrap();
+    assert_eq!(pending.status, ReceiptStatus::Pending);
+    assert!(ground.receive(pending).is_none());
+
+    let launch_id = onboard
+        .submit(Command::Launch { launch_epoch: 0 }, 0)
+        .unwrap();
+    assert_eq!(launch_id.sequence, calibration_id.sequence);
+    let launch = next_request(&mut onboard, 0);
+    let receipt = link.receive(&mut runtime, launch).unwrap();
+    assert!(ground.receive(receipt).is_none());
+    assert_eq!(
+        onboard.receive(receipt).unwrap().result,
+        CommandResult::Confirmed(CommandOutcome::Rejected(Rejection::CalibrationInProgress))
+    );
+
+    let offset = Vec3::new(8., -15., 10.);
+    let gain = quadcopter::Matrix3::new(1.2, 0.18, 0.05, 0.18, 0.8, -0.09, 0.05, -0.09, 1.1);
+    let expected_correction = gain.try_inverse().unwrap();
+    let strength = MagneticField::default().strength_ut;
+    let mut terminal = None;
+    for i in 0..80 {
+        let mut frame = stationary_frame(12_000_000 + i * 40_000);
+        let direction = match i % 14 {
+            index @ 0..=5 => Vec3::ith(index as usize / 2, if index % 2 == 0 { 1. } else { -1. }),
+            index => Vec3::from_fn(|axis, _| {
+                if ((index - 6) >> axis) & 1 == 0 {
+                    1.
+                } else {
+                    -1.
+                }
+            })
+            .normalize(),
+        };
+        frame.imu.as_mut().unwrap().magnetometer_ut = Some(gain * (strength * direction) + offset);
+        let tick = link.step(&mut runtime, &mut frame, true).unwrap();
+        assert!(tick.flight.motors_inhibited);
+        assert_eq!(replay.step(&frame).unwrap().estimate, frame.estimate);
+        if i == 0 {
+            assert!(tick.telemetry.iter().any(|message| matches!(
+                message.payload,
+                TelemetryPayload::MagnetometerCalibration(CalibrationStatus::Collecting { instruction, .. })
+                    if instruction.text().contains("upside down")
+            )));
+        }
+        if let Some(calibration) = frame.magnetic_calibration {
+            assert!((calibration.offset_ut - offset).norm() < 0.001);
+            assert!((calibration.correction_matrix() - expected_correction).norm() < 0.001);
+            assert!(frame.estimator_reset);
+            assert!(tick.telemetry.iter().any(|message| message.payload
+                == TelemetryPayload::MagnetometerCalibration(CalibrationStatus::Calibrated(
+                    calibration
+                ))));
+            terminal = Some(tick.receipts[0]);
+            break;
+        }
+    }
+    // Ignore the completion message and recover its receipt on the next retry.
+    let retry = next_request(&mut ground, 16_000_000);
+    let receipt = link.receive(&mut runtime, retry).unwrap();
+    assert_eq!(Some(receipt), terminal);
+    assert_eq!(receipt.id, calibration_id);
+    assert_eq!(
+        ground.receive(receipt).unwrap().result,
+        CommandResult::Confirmed(CommandOutcome::Applied)
+    );
+
+    for i in 0..50 {
+        let mut frame = stationary_frame(16_000_000 + i * 10_000);
+        frame.imu.as_mut().unwrap().magnetometer_ut =
+            Some(gain * MagneticField::default().enu_ut() + offset);
+        link.step(&mut runtime, &mut frame, true).unwrap();
+        assert_eq!(replay.step(&frame).unwrap().estimate, frame.estimate);
+        if let Some(estimate) = frame.estimate {
+            assert!(estimate.magnetic_heading_aiding);
+        }
+    }
+    assert!(matches!(
+        runtime.status(),
+        FlightStatus::Off { ready: true, .. }
+    ));
+}
+
+#[test]
+fn calibration_failure_reports_a_timeout_to_the_issuer() {
+    use quadcopter::magnetometer::CalibrationStatus;
+
+    let mut runtime = MissionRuntime::new(&mission_header()).unwrap();
+    let mut link = FlightLink::new(SESSION);
+    let request = request(0, Command::CalibrateMagnetometer);
+    assert_eq!(
+        link.receive(&mut runtime, request).unwrap().status,
+        ReceiptStatus::Pending
+    );
+    link.step(&mut runtime, &mut stationary_frame(0), true)
+        .unwrap();
+    let mut end = stationary_frame(60_000_000);
+    let tick = link.step(&mut runtime, &mut end, true).unwrap();
+    assert!(end.magnetic_calibration.is_none());
+    assert!(tick.flight.motors_inhibited);
+    assert!(tick.telemetry.iter().any(|message| message.payload
+        == TelemetryPayload::MagnetometerCalibration(CalibrationStatus::TimedOut)));
+    assert_eq!(
+        tick.receipts[0].status,
+        ReceiptStatus::Finished(CommandOutcome::Rejected(Rejection::CalibrationTimedOut))
+    );
 }

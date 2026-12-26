@@ -4,13 +4,15 @@ use super::{
 };
 use crate::{
     Result, Vec3,
+    magnetometer::CalibrationStatus,
     mission::LandingReason,
     pipeline::Output,
     recording::Frame,
-    runtime::{LaunchRejection, MissionRuntime},
+    runtime::{CalibrationRejection, LaunchRejection, MissionRuntime},
     telemetry::{Estimate, FlightStatus, Imu},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const STATUS_INTERVAL_US: u64 = 1_000_000;
 
@@ -31,6 +33,7 @@ pub enum TelemetryPayload {
     },
     Estimate(Estimate),
     Status(FlightStatus),
+    MagnetometerCalibration(CalibrationStatus),
     Event(FlightEvent),
 }
 
@@ -50,11 +53,18 @@ pub struct LinkTick {
     pub receipts: Vec<CommandReceipt>,
 }
 
-/// Adapter for the built-in mission runtime. The caller moves messages over
-/// its link and decides which best-effort telemetry to send.
-pub struct FlightLink {
+struct ClientSession {
     inbox: CommandInbox,
     newest_gps_sequence: Option<u64>,
+}
+
+/// Transport-independent adapter. Send the shared telemetry to any listeners,
+/// and route command receipts using their session IDs.
+#[derive(Default)]
+pub struct FlightLink {
+    sessions: BTreeMap<u64, ClientSession>,
+    pending_calibration: Option<CommandId>,
+    last_calibration_status: Option<(u64, CalibrationStatus)>,
     landing_reason: Option<LandingReason>,
     gps_fusion_disabled: bool,
     last_touchdown_us: Option<u64>,
@@ -64,15 +74,43 @@ pub struct FlightLink {
 
 impl FlightLink {
     pub fn new(session: u64) -> Self {
-        Self {
+        let mut link = Self::default();
+        link.register_session(session);
+        link
+    }
+
+    /// Register a new command session. Each client needs a distinct session ID.
+    pub fn register_session(&mut self, session: u64) -> bool {
+        use std::collections::btree_map::Entry;
+        let Entry::Vacant(slot) = self.sessions.entry(session) else {
+            return false;
+        };
+        slot.insert(ClientSession {
             inbox: CommandInbox::new(session),
             newest_gps_sequence: None,
-            landing_reason: None,
-            gps_fusion_disabled: false,
-            last_touchdown_us: None,
-            pending_launch: None,
-            last_status: None,
+        });
+        true
+    }
+
+    /// Drop command history on disconnect. Use a fresh session ID on reconnect.
+    pub fn remove_session(&mut self, session: u64) -> bool {
+        if self.pending_launch.is_some_and(|id| id.session == session) {
+            self.pending_launch = None;
         }
+        if self
+            .pending_calibration
+            .is_some_and(|id| id.session == session)
+        {
+            self.pending_calibration = None;
+        }
+        self.sessions.remove(&session).is_some()
+    }
+
+    fn finish(&mut self, id: CommandId, outcome: CommandOutcome) -> Option<CommandReceipt> {
+        self.sessions
+            .get_mut(&id.session)?
+            .inbox
+            .finish(id, outcome)
     }
 
     pub fn receive(
@@ -80,7 +118,8 @@ impl FlightLink {
         runtime: &mut MissionRuntime,
         request: CommandRequest,
     ) -> Option<CommandReceipt> {
-        match self.inbox.receive(request)? {
+        let client = self.sessions.get_mut(&request.id.session)?;
+        match client.inbox.receive(request)? {
             Arrival::Reply(receipt) => Some(receipt),
             Arrival::Execute(request) => {
                 let outcome = match request.command {
@@ -102,10 +141,13 @@ impl FlightLink {
                     }
                     Command::SetGpsFusion { enabled } => {
                         let sequence = request.id.sequence;
-                        if self.newest_gps_sequence.is_some_and(|last| sequence < last) {
+                        if client
+                            .newest_gps_sequence
+                            .is_some_and(|last| sequence < last)
+                        {
                             CommandOutcome::Rejected(Rejection::Superseded)
                         } else {
-                            self.newest_gps_sequence = Some(sequence);
+                            client.newest_gps_sequence = Some(sequence);
                             if runtime.set_gps_fusion(enabled) {
                                 CommandOutcome::Applied
                             } else {
@@ -114,10 +156,26 @@ impl FlightLink {
                         }
                     }
                     Command::CalibrateMagnetometer => {
-                        CommandOutcome::Rejected(Rejection::Unsupported)
+                        match runtime.start_magnetometer_calibration() {
+                            Ok(()) => {
+                                self.pending_calibration = Some(request.id);
+                                return Some(CommandReceipt {
+                                    id: request.id,
+                                    status: ReceiptStatus::Pending,
+                                });
+                            }
+                            Err(reason) => CommandOutcome::Rejected(match reason {
+                                CalibrationRejection::MotorsNotOff => {
+                                    Rejection::CalibrationRequiresMotorsOff
+                                }
+                                CalibrationRejection::InProgress => {
+                                    Rejection::CalibrationInProgress
+                                }
+                            }),
+                        }
                     }
                 };
-                self.inbox.finish(request.id, outcome)
+                client.inbox.finish(request.id, outcome)
             }
         }
     }
@@ -153,7 +211,7 @@ impl FlightLink {
         }
         if let Some(result) = runtime.take_launch_result() {
             if let Some(id) = self.pending_launch.take()
-                && let Some(receipt) = self.inbox.finish(id, launch_outcome(result))
+                && let Some(receipt) = self.finish(id, launch_outcome(result))
             {
                 receipts.push(receipt);
             }
@@ -163,6 +221,25 @@ impl FlightLink {
                 FlightEvent::LaunchCancelled
             };
             push(TelemetryPayload::Event(event));
+        }
+        if let Some(status) = runtime.calibration_status() {
+            let collecting = matches!(status, CalibrationStatus::Collecting { .. });
+            if self.last_calibration_status.is_none_or(|(time, previous)| {
+                std::mem::discriminant(&status) != std::mem::discriminant(&previous)
+                    || frame.t_us.saturating_sub(time) >= STATUS_INTERVAL_US
+            }) {
+                push(TelemetryPayload::MagnetometerCalibration(status));
+                self.last_calibration_status = Some((frame.t_us, status));
+            }
+            if !collecting && let Some(id) = self.pending_calibration.take() {
+                let outcome = match status {
+                    CalibrationStatus::Calibrated(_) => CommandOutcome::Applied,
+                    _ => CommandOutcome::Rejected(Rejection::CalibrationTimedOut),
+                };
+                if let Some(receipt) = self.finish(id, outcome) {
+                    receipts.push(receipt);
+                }
+            }
         }
         if let Some(estimate) = frame.estimate {
             push(TelemetryPayload::Estimate(estimate));
@@ -201,6 +278,7 @@ fn launch_outcome(result: std::result::Result<(), LaunchRejection>) -> CommandOu
             LaunchRejection::NotReady => Rejection::LaunchNotReady,
             LaunchRejection::OutsideGeofence => Rejection::LaunchOutsideGeofence,
             LaunchRejection::Cancelled => Rejection::LaunchCancelled,
+            LaunchRejection::CalibrationInProgress => Rejection::CalibrationInProgress,
         }),
     }
 }

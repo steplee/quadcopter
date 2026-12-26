@@ -3,6 +3,7 @@ use crate::{
     FRAME_US, GRAVITY, Matrix3, Result, STEP_US, Vec3,
     airframe::Airframe,
     finite,
+    magnetometer::MagneticField,
     recording::{
         Frame, Imu, PRESSURE_SCALE_HEIGHT_M, REFERENCE_PRESSURE_PA, State, Truth, valid_state,
     },
@@ -41,6 +42,26 @@ impl ImuErrors {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MagnetometerSim {
+    pub field: MagneticField,
+    pub noise_std_ut: f32,
+    pub offset_ut: Vec3,
+    pub gain: Vec3,
+}
+
+impl Default for MagnetometerSim {
+    fn default() -> Self {
+        Self {
+            field: MagneticField::default(),
+            noise_std_ut: 0.2,
+            offset_ut: Vec3::zeros(),
+            gain: Vec3::repeat(1.),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SimConfig {
     pub seed: u64,
@@ -48,6 +69,8 @@ pub struct SimConfig {
     pub wind: WindSettings,
     pub gyro: ImuErrors,
     pub accelerometer: ImuErrors,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetometer: Option<MagnetometerSim>,
     /// Per-axis standard deviation of Gaussian GPS noise, in metres.
     pub gps_std_m: Vec3,
     /// Per-axis half-width of independent uniform GPS noise, in metres.
@@ -74,6 +97,7 @@ impl Default for SimConfig {
                 resolution: 0.001,
                 limit: 160.,
             },
+            magnetometer: Some(MagnetometerSim::default()),
             gps_std_m: Vec3::new(0.10, 0.10, 0.30),
             gps_uniform_half_width_m: Vec3::zeros(),
             pressure_std_pa: 1.0,
@@ -94,6 +118,13 @@ impl SimConfig {
         self.wind.validate()?;
         if !self.gyro.validate()
             || !self.accelerometer.validate()
+            || self.magnetometer.is_some_and(|mag| {
+                !mag.field.valid()
+                    || !mag.noise_std_ut.is_finite()
+                    || mag.noise_std_ut < 0.
+                    || !finite(&mag.offset_ut)
+                    || !mag.gain.iter().all(|&gain| gain.is_finite() && gain > 0.)
+            })
             || !self
                 .gps_std_m
                 .iter()
@@ -121,6 +152,7 @@ pub struct Simulator {
     config: SimConfig,
     rng: ChaCha8Rng,
     gps_uniform_rng: ChaCha8Rng,
+    magnetometer_rng: ChaCha8Rng,
     state: State,
     t_us: u64,
     ground_plane: bool,
@@ -163,9 +195,12 @@ impl Simulator {
         let mut gps_uniform_rng = rng.clone();
         // Independent draws preserve the seeded Gaussian and other sensor samples.
         gps_uniform_rng.set_stream(1);
+        let mut magnetometer_rng = rng.clone();
+        magnetometer_rng.set_stream(2);
         Ok(Self {
             rng,
             gps_uniform_rng,
+            magnetometer_rng,
             airframe,
             inverse_inertia,
             config,
@@ -265,15 +300,34 @@ impl Simulator {
         // Keep time-zero sampling idempotent.
         self.rng.set_word_pos(0);
         self.gps_uniform_rng.set_word_pos(0);
+        self.magnetometer_rng.set_word_pos(0);
         Ok(self.observe())
     }
 
     fn observe(&mut self) -> Frame {
+        let ideal_magnetic = self
+            .config
+            .magnetometer
+            .map(|mag| self.state.attitude.inverse() * mag.field.enu_ut());
         let ideal = Imu {
+            magnetometer_ut: ideal_magnetic,
             gyro_rad_s: self.state.angular_velocity_rad_s,
             accel_m_s2: self.specific_force,
         };
+        let magnetic = if self.t_us.is_multiple_of(40_000) {
+            self.config
+                .magnetometer
+                .zip(ideal_magnetic)
+                .map(|(mag, truth)| {
+                    let error =
+                        Vec3::from_fn(|_, _| noise(&mut self.magnetometer_rng, mag.noise_std_ut));
+                    truth.component_mul(&mag.gain) + mag.offset_ut + error
+                })
+        } else {
+            None
+        };
         let imu = Imu {
+            magnetometer_ut: magnetic,
             gyro_rad_s: self.config.gyro.observe(ideal.gyro_rad_s, &mut self.rng),
             accel_m_s2: self
                 .config

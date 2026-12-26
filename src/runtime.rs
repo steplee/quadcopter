@@ -3,6 +3,7 @@
 use crate::{
     GRAVITY, Result,
     landing_navigation::GpsFix,
+    magnetometer::{CalibrationStatus, Calibrator},
     mission::{LandingReason, Mission},
     pipeline::{Output, Pipeline},
     recording::{Frame, Header},
@@ -20,6 +21,13 @@ pub enum LaunchRejection {
     NotReady,
     OutsideGeofence,
     Cancelled,
+    CalibrationInProgress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationRejection {
+    MotorsNotOff,
+    InProgress,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +51,9 @@ pub struct MissionRuntime {
     touchdown_us: Option<u64>,
     remote_land_requested: bool,
     gps_fusion_enabled: bool,
+    calibration: Option<Calibrator>,
+    calibration_status: Option<CalibrationStatus>,
+    magnetic_field_strength_ut: f32,
 }
 
 impl MissionRuntime {
@@ -69,6 +80,9 @@ impl MissionRuntime {
             touchdown_us: None,
             remote_land_requested: false,
             gps_fusion_enabled: true,
+            calibration: None,
+            calibration_status: None,
+            magnetic_field_strength_ut: header.filter.unwrap_or_default().compass.field.strength_ut,
         })
     }
 
@@ -76,7 +90,9 @@ impl MissionRuntime {
         match self.power {
             Power::Off => FlightStatus::Off {
                 launch_epoch: self.launch_epoch,
-                ready: self.launch_readiness.is_ok() && self.launch_epoch < u64::MAX,
+                ready: self.launch_readiness.is_ok()
+                    && self.launch_epoch < u64::MAX
+                    && self.calibration.is_none(),
             },
             Power::LaunchPending { .. } => FlightStatus::LaunchPending,
             Power::Active if self.mission.descending() || self.remote_land_requested => {
@@ -96,6 +112,9 @@ impl MissionRuntime {
         }
         if launch_epoch != self.launch_epoch || launch_epoch == u64::MAX {
             return Err(LaunchRejection::StaleEpoch);
+        }
+        if self.calibration.is_some() {
+            return Err(LaunchRejection::CalibrationInProgress);
         }
         self.launch_readiness?;
         self.launch_result = None;
@@ -128,6 +147,42 @@ impl MissionRuntime {
         }
         self.gps_fusion_enabled = enabled;
         true
+    }
+
+    pub fn start_magnetometer_calibration(
+        &mut self,
+    ) -> std::result::Result<(), CalibrationRejection> {
+        if self.power != Power::Off {
+            return Err(CalibrationRejection::MotorsNotOff);
+        }
+        if self.calibration.is_some() {
+            return Err(CalibrationRejection::InProgress);
+        }
+        let calibration = Calibrator::new(self.last_frame_us, self.magnetic_field_strength_ut);
+        self.calibration_status = Some(calibration.progress());
+        self.calibration = Some(calibration);
+        Ok(())
+    }
+
+    pub fn calibration_status(&self) -> Option<CalibrationStatus> {
+        self.calibration_status
+    }
+
+    fn calibrate(&mut self, frame: &mut Frame) {
+        let Some(calibration) = &mut self.calibration else {
+            return;
+        };
+        let status = calibration.observe(frame.t_us, frame.imu.and_then(|imu| imu.magnetometer_ut));
+        self.calibration_status = Some(status);
+        match status {
+            CalibrationStatus::Collecting { .. } => {}
+            CalibrationStatus::Calibrated(parameters) => {
+                frame.magnetic_calibration = Some(parameters);
+                frame.estimator_reset = true;
+                self.calibration = None;
+            }
+            CalibrationStatus::TimedOut => self.calibration = None,
+        }
     }
 
     pub fn landing_reason(&self) -> Option<LandingReason> {
@@ -210,12 +265,16 @@ impl MissionRuntime {
                 self.latch_touchdown(frame);
             }
         }
+        if self.calibration.is_some() {
+            frame.validate(self.last_frame_us)?;
+        }
         frame.gps_fusion_disabled = !self.gps_fusion_enabled;
         if self.power != Power::Active {
             frame.estimator_reset = ground_contact && self.reacquire_ground;
             // Reinitialize from the new stationary location after being carried.
             self.reacquire_ground = !ground_contact;
         }
+        self.calibrate(frame);
         let estimate = self.pipeline.estimate(frame)?;
         self.last_frame_us = Some(frame.t_us);
         if self.power != Power::Active {

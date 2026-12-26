@@ -2,7 +2,9 @@ use crate::{
     Result, Vec3,
     airframe::{Airframe, Project},
     controller::ControllerSettings,
+    estimator::FilterSettings,
     finite,
+    magnetometer::MagneticCalibration,
     mission::{LandingReason, MissionSettings},
     sim::SimConfig,
 };
@@ -37,6 +39,8 @@ pub struct Frame {
     pub gps_fusion_disabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub estimator_reset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetic_calibration: Option<MagneticCalibration>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub geofence_landing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +70,8 @@ pub const PRESSURE_SCALE_HEIGHT_M: f32 = 8_434.5;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ReplaySettings {
-    pub initial_yaw_rad: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_yaw_rad: Option<f32>,
     pub enable_control: bool,
 }
 
@@ -93,6 +98,8 @@ pub struct Header {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller: Option<ControllerSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission: Option<MissionSettings>,
 }
 
@@ -112,6 +119,7 @@ impl Header {
             scenario: None,
             replay: None,
             controller: None,
+            filter: None,
             mission: None,
         }
     }
@@ -128,7 +136,8 @@ impl Header {
             || self.initial_yaw_rad.is_some_and(|yaw| !yaw.is_finite())
             || self
                 .replay
-                .is_some_and(|settings| !settings.initial_yaw_rad.is_finite())
+                .and_then(|settings| settings.initial_yaw_rad)
+                .is_some_and(|yaw| !yaw.is_finite())
         {
             return Err("invalid reference pressure or heading".into());
         }
@@ -139,6 +148,9 @@ impl Header {
             config.validate()?;
         }
         if let Some(settings) = &self.controller {
+            settings.validate()?;
+        }
+        if let Some(settings) = self.filter {
             settings.validate()?;
         }
         if let Some(settings) = &self.mission {
@@ -173,6 +185,9 @@ impl Frame {
             return Err(format!("frame {} is out of order", self.t_us).into());
         }
         if self.imu.is_some_and(|v| !valid_imu(v))
+            || self
+                .magnetic_calibration
+                .is_some_and(|calibration| !calibration.valid())
             || self.gps_position_m.is_some_and(|v| !finite(&v))
             || self.pressure_pa.is_some_and(|v| !v.is_finite() || v <= 0.)
             || self.truth.is_some_and(|v| {

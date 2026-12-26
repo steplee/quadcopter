@@ -17,14 +17,24 @@ struct App {
     replay: Replay,
     simulation: Simulation,
     tab: Tab,
+    system_section: SystemSection,
     format: wgpu::TextureFormat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Airframe,
+    System,
     Simulation,
     Replay,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SystemSection {
+    #[default]
+    Airframe,
+    Sensors,
+    Filter,
+    Controller,
 }
 
 struct Editor {
@@ -259,13 +269,38 @@ impl eframe::App for App {
         }
         egui::TopBottomPanel::top("tabs").show(context, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Airframe, "Airframe");
+                ui.selectable_value(&mut self.tab, Tab::System, "System");
                 ui.selectable_value(&mut self.tab, Tab::Simulation, "Simulation");
                 ui.selectable_value(&mut self.tab, Tab::Replay, "Replay");
             });
         });
         egui::CentralPanel::default().show(context, |ui| match self.tab {
-            Tab::Airframe => self.editor.show(ui, self.format),
+            Tab::System => {
+                ui.horizontal(|ui| {
+                    for (section, label) in [
+                        (SystemSection::Airframe, "Airframe"),
+                        (SystemSection::Sensors, "Sensors"),
+                        (SystemSection::Filter, "Filter"),
+                        (SystemSection::Controller, "Controller"),
+                    ] {
+                        ui.selectable_value(&mut self.system_section, section, label);
+                    }
+                });
+                ui.separator();
+                match self.system_section {
+                    SystemSection::Airframe => self.editor.show(ui, self.format),
+                    section => {
+                        egui::ScrollArea::vertical()
+                            .show(ui, |ui| match section {
+                                SystemSection::Sensors => self.simulation.sensors(ui),
+                                SystemSection::Filter => self.simulation.filter(ui),
+                                SystemSection::Controller => self.simulation.controller(ui),
+                                SystemSection::Airframe => unreachable!(),
+                            })
+                            .inner
+                    }
+                }
+            }
             Tab::Simulation => self.simulation.show(ui, &self.editor),
             Tab::Replay => self.replay.show(ui, self.format),
         });
@@ -303,6 +338,7 @@ fn main() -> eframe::Result {
                 replay,
                 simulation: Simulation::default(),
                 tab,
+                system_section: SystemSection::default(),
                 format,
             }))
         }),

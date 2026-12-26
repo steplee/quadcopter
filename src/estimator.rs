@@ -1,8 +1,10 @@
 use crate::{
     Attitude, GRAVITY, Matrix3, Result, Vec3, finite,
+    magnetometer::{CompassSettings, MagneticCalibration},
     telemetry::{Estimate, Health, Imu, Observation, State, valid_imu},
 };
 use nalgebra::{SMatrix, SVector};
+use serde::{Deserialize, Serialize};
 
 type Covariance = SMatrix<f32, 15, 15>;
 type ErrorState = SVector<f32, 15>;
@@ -19,11 +21,14 @@ struct Startup {
     gps_count: u32,
     altitude_sum: f32,
     altitude_count: u32,
+    magnetic_sum: Vec3,
+    magnetic_count: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct EstimatorSettings {
-    pub initial_yaw_rad: f32,
+    pub initial_yaw_rad: Option<f32>,
+    pub compass: CompassSettings,
     pub gps_std_m: Vec3,
     pub baro_std_m: f32,
     pub gyro_noise_density: f32,
@@ -37,7 +42,8 @@ pub struct EstimatorSettings {
 impl Default for EstimatorSettings {
     fn default() -> Self {
         Self {
-            initial_yaw_rad: 0.,
+            initial_yaw_rad: Some(0.),
+            compass: CompassSettings::default(),
             gps_std_m: Vec3::new(1.5, 1.5, 3.),
             baro_std_m: 0.5,
             gyro_noise_density: 0.003,
@@ -50,6 +56,61 @@ impl Default for EstimatorSettings {
     }
 }
 
+/// Filter settings shared by live processing and recording replay.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterSettings {
+    pub compass: CompassSettings,
+    pub noise: Option<FilterNoise>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct FilterNoise {
+    pub gps_std_m: Vec3,
+    pub baro_std_m: f32,
+    pub gyro_noise_density: f32,
+    pub accel_noise_density: f32,
+}
+
+impl Default for FilterNoise {
+    fn default() -> Self {
+        let settings = EstimatorSettings::default();
+        Self {
+            gps_std_m: settings.gps_std_m,
+            baro_std_m: settings.baro_std_m,
+            gyro_noise_density: settings.gyro_noise_density,
+            accel_noise_density: settings.accel_noise_density,
+        }
+    }
+}
+
+impl FilterSettings {
+    pub fn for_simulation() -> Self {
+        let mut settings = Self::default();
+        settings.compass.calibration = Some(MagneticCalibration::default());
+        settings
+    }
+
+    pub fn validate(self) -> Result<()> {
+        let mut settings = EstimatorSettings {
+            compass: self.compass,
+            ..EstimatorSettings::default()
+        };
+        self.apply(&mut settings);
+        Estimator::new(settings).map(|_| ())
+    }
+
+    pub(crate) fn apply(self, settings: &mut EstimatorSettings) {
+        settings.compass = self.compass;
+        if let Some(noise) = self.noise {
+            settings.gps_std_m = noise.gps_std_m;
+            settings.baro_std_m = noise.baro_std_m;
+            settings.gyro_noise_density = noise.gyro_noise_density;
+            settings.accel_noise_density = noise.accel_noise_density;
+        }
+    }
+}
+
 pub struct Estimator {
     settings: EstimatorSettings,
     state: State,
@@ -57,7 +118,6 @@ pub struct Estimator {
     gyro_bias: Vec3,
     accel_bias: Vec3,
     startup: Option<Startup>,
-    initial_yaw: f32,
     gps_std: Vec3,
     baro_std: f32,
     gyro_noise_density: f32,
@@ -66,6 +126,7 @@ pub struct Estimator {
     last_imu: Option<(u64, Imu)>,
     last_gps: Option<u64>,
     last_baro: Option<u64>,
+    last_magnetic_aid: Option<u64>,
 }
 
 fn skew(v: Vec3) -> Matrix3<f32> {
@@ -76,6 +137,7 @@ impl Estimator {
     pub fn new(settings: EstimatorSettings) -> Result<Self> {
         let EstimatorSettings {
             initial_yaw_rad: initial_yaw,
+            compass,
             gps_std_m: gps_std,
             baro_std_m: baro_std,
             gyro_noise_density,
@@ -85,7 +147,8 @@ impl Estimator {
             initial_gyro_bias_std: gyro_bias_std,
             initial_horizontal_accel_bias_std: horizontal_bias_std,
         } = settings;
-        if !initial_yaw.is_finite()
+        if initial_yaw.is_some_and(|yaw| !yaw.is_finite())
+            || !compass.valid()
             || !gps_std
                 .iter()
                 .copied()
@@ -132,7 +195,6 @@ impl Estimator {
             gyro_bias: Vec3::zeros(),
             accel_bias: Vec3::zeros(),
             startup: Some(Startup::default()),
-            initial_yaw,
             gps_std,
             baro_std,
             gyro_noise_density,
@@ -141,7 +203,17 @@ impl Estimator {
             last_imu: None,
             last_gps: None,
             last_baro: None,
+            last_magnetic_aid: None,
         })
+    }
+
+    pub(crate) fn set_magnetic_calibration(&mut self, calibration: MagneticCalibration) {
+        self.settings.compass.calibration = Some(calibration);
+        self.last_magnetic_aid = None;
+        if let Some(startup) = &mut self.startup {
+            startup.magnetic_sum = Vec3::zeros();
+            startup.magnetic_count = 0;
+        }
     }
 
     pub(crate) fn reinitialize(&mut self) -> Result<()> {
@@ -173,6 +245,11 @@ impl Estimator {
             return Err("invalid or out-of-order estimator observation".into());
         }
         let altitude = frame.baro_altitude_m;
+        let compass = self.settings.compass;
+        let magnetic = frame
+            .imu
+            .and_then(|imu| imu.magnetometer_ut)
+            .and_then(|raw| compass.corrected(raw));
         if let Some(startup) = &mut self.startup {
             if let Some(imu) = frame.imu {
                 let interrupted = self
@@ -187,6 +264,10 @@ impl Estimator {
                     startup.count += 1;
                     startup.gyro += imu.gyro_rad_s;
                     startup.acceleration += imu.accel_m_s2;
+                    if let Some(magnetic) = magnetic {
+                        startup.magnetic_sum += magnetic;
+                        startup.magnetic_count += 1;
+                    }
                 }
             }
             if let Some(gps) = frame.gps_position_m {
@@ -200,24 +281,46 @@ impl Estimator {
                 self.last_baro = Some(t);
             }
             if startup.count >= INITIAL_SAMPLES && startup.gps_count > 0 {
-                let initial = self.startup.take().unwrap();
-                let acceleration = initial.acceleration / initial.count as f32;
+                let acceleration = startup.acceleration / startup.count as f32;
                 let tilt =
                     Attitude::rotation_between(&acceleration, &Vec3::z()).unwrap_or_else(|| {
                         Attitude::from_axis_angle(&Vec3::x_axis(), std::f32::consts::PI)
                     });
-                let (_, _, yaw) = tilt.euler_angles();
-                self.state.attitude =
-                    Attitude::from_axis_angle(&Vec3::z_axis(), self.initial_yaw - yaw) * tilt;
-                self.state.position_m = initial.gps_sum / initial.gps_count as f32;
-                for axis in 0..3 {
-                    self.covariance[(axis, axis)] /= initial.gps_count as f32;
+                let magnetic_yaw = (startup.magnetic_count > 0)
+                    .then(|| startup.magnetic_sum / startup.magnetic_count as f32)
+                    .and_then(|mean| compass.heading_error(tilt, mean));
+                let rotation = magnetic_yaw.or_else(|| {
+                    self.settings
+                        .initial_yaw_rad
+                        .map(|yaw| yaw - tilt.euler_angles().2)
+                });
+                if let Some(rotation) = rotation {
+                    let initial = self.startup.take().unwrap();
+                    self.state.attitude =
+                        Attitude::from_axis_angle(&Vec3::z_axis(), rotation) * tilt;
+                    if magnetic_yaw.is_some() {
+                        self.last_magnetic_aid = Some(t);
+                        let up = self.state.attitude.inverse() * Vec3::z();
+                        let tilt_variance = self.settings.initial_tilt_std.powi(2);
+                        let heading_variance = compass.heading_std_deg.to_radians().powi(2);
+                        let attitude_covariance = Matrix3::identity() * tilt_variance
+                            + (up * up.transpose()) * (heading_variance - tilt_variance);
+                        self.covariance
+                            .fixed_view_mut::<3, 3>(6, 6)
+                            .copy_from(&attitude_covariance);
+                    }
+                    self.state.position_m = initial.gps_sum / initial.gps_count as f32;
+                    for axis in 0..3 {
+                        self.covariance[(axis, axis)] /= initial.gps_count as f32;
+                    }
+                    if initial.altitude_count > 0 {
+                        self.state.position_m.z =
+                            initial.altitude_sum / initial.altitude_count as f32;
+                        self.covariance[(2, 2)] =
+                            self.baro_std.powi(2) / initial.altitude_count as f32;
+                    }
+                    self.gyro_bias = initial.gyro / initial.count as f32;
                 }
-                if initial.altitude_count > 0 {
-                    self.state.position_m.z = initial.altitude_sum / initial.altitude_count as f32;
-                    self.covariance[(2, 2)] = self.baro_std.powi(2) / initial.altitude_count as f32;
-                }
-                self.gyro_bias = initial.gyro / initial.count as f32;
             }
         } else {
             if let (Some(previous), Some((sample, imu))) = (self.last_frame, self.last_imu) {
@@ -248,6 +351,19 @@ impl Estimator {
                 && self.correct_position(2, altitude, self.baro_std)
             {
                 self.last_baro = Some(t);
+            }
+            if let Some(magnetic) = magnetic
+                && let Some(residual) = compass.heading_error(self.state.attitude, magnetic)
+            {
+                // Fuse heading about world up in the filter's body-frame error coordinates.
+                let derivative = self.state.attitude.inverse() * Vec3::z();
+                let mut jacobian = ErrorState::zeros();
+                jacobian.fixed_rows_mut::<3>(6).copy_from(&derivative);
+                let column = self.covariance * jacobian;
+                let variance = jacobian.dot(&column) + compass.heading_std_deg.to_radians().powi(2);
+                if self.correct_scalar(residual, column, variance) {
+                    self.last_magnetic_aid = Some(t);
+                }
             }
         }
         self.last_frame = Some(t);
@@ -293,6 +409,7 @@ impl Estimator {
             gyro_bias_rad_s: self.gyro_bias,
             accel_bias_m_s2: self.accel_bias,
             health,
+            magnetic_heading_aiding: recent(self.last_magnetic_aid, AID_TIMEOUT_US),
         }))
     }
 
@@ -347,10 +464,14 @@ impl Estimator {
     fn correct_position(&mut self, axis: usize, measurement: f32, std: f32) -> bool {
         let residual = measurement - self.state.position_m[axis];
         let variance = self.covariance[(axis, axis)] + std.powi(2);
+        let column = self.covariance.column(axis).into_owned();
+        self.correct_scalar(residual, column, variance)
+    }
+
+    fn correct_scalar(&mut self, residual: f32, column: ErrorState, variance: f32) -> bool {
         if residual.powi(2) > 36. * variance {
             return false;
         }
-        let column = self.covariance.column(axis).into_owned();
         let correction: ErrorState = column * (residual / variance);
         self.covariance -= (column * column.transpose()) / variance;
         self.state.position_m += correction.fixed_rows::<3>(0);

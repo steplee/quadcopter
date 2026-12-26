@@ -17,6 +17,9 @@ pub struct ControllerSettings {
     pub position_i: Vec3,
     pub attitude_p: Vec3,
     pub body_rate_p: Vec3,
+    /// Maximum horizontal target speed in metres per second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_ground_speed_m_s: Option<f32>,
     pub max_tilt_deg: f32,
     pub max_rate_rad_s: f32,
     pub acceleration_time_constant_s: f32,
@@ -30,6 +33,7 @@ impl Default for ControllerSettings {
             position_i: Vec3::new(0.025, 0.025, 0.34),
             attitude_p: Vec3::new(4.2, 4.2, 2.7),
             body_rate_p: Vec3::new(9., 9., 6.5),
+            max_ground_speed_m_s: None,
             max_tilt_deg: 0.32_f32.to_degrees(),
             max_rate_rad_s: 2.,
             acceleration_time_constant_s: 0.16,
@@ -49,6 +53,12 @@ impl ControllerSettings {
         if gains
             .iter()
             .any(|g| !g.iter().all(|&v| v.is_finite() && v >= 0.))
+            || self.max_ground_speed_m_s.is_some_and(|speed| {
+                !speed.is_finite()
+                    || speed <= 0.
+                    || self.velocity_d.x <= 0.
+                    || self.velocity_d.y <= 0.
+            })
             || !(0. ..90.).contains(&self.max_tilt_deg)
             || !self.max_rate_rad_s.is_finite()
             || self.max_rate_rad_s <= 0.
@@ -147,9 +157,24 @@ impl Controller {
         let state = estimate.state;
         let position_error = setpoint.position_m - state.position_m;
         let integral = (self.position_integral + position_error * dt).map(|v| v.clamp(-1.5, 1.5));
-        let mut acceleration = self.settings.position_p.component_mul(&position_error)
+        let position_drive = self.settings.position_p.component_mul(&position_error);
+        let integral_drive = self.settings.position_i.component_mul(&integral);
+        let mut acceleration = position_drive
             - self.settings.velocity_d.component_mul(&state.velocity_m_s)
-            + self.settings.position_i.component_mul(&integral);
+            + integral_drive;
+        let mut speed_limited = false;
+        if let Some(limit) = self.settings.max_ground_speed_m_s {
+            let damping = self.settings.velocity_d.xy();
+            let drive = position_drive.xy() + integral_drive.xy();
+            let mut target_velocity = drive.component_div(&damping);
+            let speed = target_velocity.norm();
+            if speed > limit {
+                target_velocity *= limit / speed;
+                speed_limited = true;
+            }
+            let correction = damping.component_mul(&(target_velocity - state.velocity_m_s.xy()));
+            acceleration.fixed_rows_mut::<2>(0).copy_from(&correction);
+        }
         let raw_vertical = acceleration.z + GRAVITY;
         acceleration.z = raw_vertical.clamp(GRAVITY * 0.25, GRAVITY * 1.55);
         let vertical_limited = raw_vertical != acceleration.z;
@@ -198,7 +223,12 @@ impl Controller {
         };
         let saturated = allocation_limited || horizontal > limit || vertical_limited;
         if !saturated {
-            self.position_integral = integral;
+            self.position_integral.z = integral.z;
+            if !speed_limited {
+                self.position_integral
+                    .fixed_rows_mut::<2>(0)
+                    .copy_from(&integral.xy());
+            }
         }
         Ok(Some(Control {
             rotor_thrust_fraction: bounded.into(),

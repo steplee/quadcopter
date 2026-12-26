@@ -2,6 +2,7 @@ use crate::{
     Attitude, FRAME_US, Result, STEP_US, Vec3,
     airframe::Project,
     controller::{Controller, ControllerSettings},
+    estimator::FilterSettings,
     mission::{LandingReason, Mission, MissionSettings},
     pipeline::Pipeline,
     recording::{Control, FlightStatus, Frame, Header, Setpoint, State},
@@ -54,6 +55,7 @@ pub struct FlightSettings {
     pub seconds: f64,
     pub simulation: SimConfig,
     pub controller: ControllerSettings,
+    pub filter: FilterSettings,
     pub mission: MissionSettings,
 }
 
@@ -63,6 +65,7 @@ impl Default for FlightSettings {
             seconds: 120.,
             simulation: SimConfig::default(),
             controller: ControllerSettings::default(),
+            filter: FilterSettings::for_simulation(),
             mission: MissionSettings::default(),
         }
     }
@@ -93,6 +96,7 @@ impl Flight {
             seconds,
             simulation: config,
             controller: controller_settings,
+            filter,
             mission: mission_settings,
         } = settings;
         if !seconds.is_finite() || !(0. ..=86_400.).contains(&seconds) {
@@ -126,6 +130,7 @@ impl Flight {
         header.geographic_origin = mission.as_ref().and_then(Mission::geographic_origin);
         header.reference_pressure_pa = config.reference_pressure_pa;
         header.scenario = Some(scenario.name().into());
+        header.filter = Some(filter);
         header.controller = scenario.closed_loop().then_some(controller_settings);
         header.mission = mission.as_ref().map(|_| mission_settings);
         header.project = Some(project);

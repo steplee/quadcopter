@@ -31,9 +31,7 @@ impl Pipeline {
     pub fn new(header: &Header, enable_control: bool) -> Result<Self> {
         header.validate()?;
         let mut settings = EstimatorSettings {
-            initial_yaw_rad: header
-                .initial_yaw_rad
-                .ok_or("an initial yaw is required for estimation")?,
+            initial_yaw_rad: header.initial_yaw_rad,
             ..EstimatorSettings::default()
         };
         if let Some(sim) = &header.simulation {
@@ -47,6 +45,9 @@ impl Pipeline {
             settings.initial_tilt_std = 0.006;
             settings.initial_gyro_bias_std = 0.00035;
             settings.initial_horizontal_accel_bias_std = 0.02;
+        }
+        if let Some(filter) = header.filter {
+            filter.apply(&mut settings);
         }
         Ok(Self {
             estimator: Estimator::new(settings)?,
@@ -92,6 +93,9 @@ impl Pipeline {
                 -PRESSURE_SCALE_HEIGHT_M * ratio.ln() as f32
             }),
         };
+        if let Some(calibration) = frame.magnetic_calibration {
+            self.estimator.set_magnetic_calibration(calibration);
+        }
         if frame.estimator_reset {
             self.estimator.reinitialize()?;
         }

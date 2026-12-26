@@ -6,6 +6,7 @@ pub mod geodesy;
 mod geofence;
 pub mod landing_navigation;
 pub mod link;
+pub mod magnetometer;
 pub mod mission;
 pub mod mission_file;
 pub mod pipeline;

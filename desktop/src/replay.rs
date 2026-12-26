@@ -3,9 +3,11 @@ use crate::{
     scene::{self, Camera, Mesh, View},
 };
 use eframe::egui::{self, Color32};
-use egui_plot::{Legend, Line, Plot, PlotPoint, PlotPoints, Points, VLine};
+use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, Points, VLine};
+use nalgebra::{Matrix2, Vector2};
 use quadcopter::{
     Result, Vec3,
+    magnetometer::MagneticCalibration,
     recording::{Frame, Header, Reader, State, Writer},
 };
 use std::{
@@ -26,6 +28,7 @@ pub(crate) struct Recording {
     tracks: [Track; 4],
     gps_fixes: Vec<(u64, Vec3)>,
     overview: View,
+    compass: CompassPlot,
 }
 
 impl Recording {
@@ -139,6 +142,7 @@ impl Recording {
             .iter()
             .filter_map(|frame| frame.gps_position_m.map(|position| (frame.t_us, position)))
             .collect();
+        let compass = CompassPlot::new(&header, &frames);
         Ok(Self {
             header,
             frames,
@@ -147,6 +151,7 @@ impl Recording {
             tracks,
             gps_fixes,
             overview,
+            compass,
         })
     }
 
@@ -161,6 +166,117 @@ impl Recording {
             writer.write_frame(frame)?;
         }
         writer.finish()
+    }
+}
+
+struct CompassPlot {
+    strength_ut: f32,
+    calibrated_ellipse: Option<(Vector2<f64>, Matrix2<f64>)>,
+    samples: Vec<PlotPoint>,
+    sample_count: usize,
+}
+
+impl CompassPlot {
+    fn new(header: &Header, frames: &[Frame]) -> Self {
+        let compass = header.filter.unwrap_or_default().compass;
+        let strength_ut = compass.field.strength_ut;
+        let calibration = frames
+            .iter()
+            .rev()
+            .find_map(|frame| frame.magnetic_calibration)
+            .or(compass.calibration);
+        let magnetic_samples = || frames.iter().filter_map(|frame| frame.imu?.magnetometer_ut);
+        let sample_count = magnetic_samples().count();
+        let samples = magnetic_samples()
+            .step_by(sample_count.div_ceil(5000).max(1))
+            .map(|sample| {
+                PlotPoint::new(
+                    f64::from(sample.x / strength_ut),
+                    f64::from(sample.y / strength_ut),
+                )
+            })
+            .collect();
+        Self {
+            strength_ut,
+            calibrated_ellipse: calibration
+                .and_then(|calibration| Self::project_ellipse(calibration, strength_ut)),
+            samples,
+            sample_count,
+        }
+    }
+
+    fn project_ellipse(
+        calibration: MagneticCalibration,
+        strength_ut: f32,
+    ) -> Option<(Vector2<f64>, Matrix2<f64>)> {
+        // The XY projection of a transformed unit sphere has shape XY * XYᵀ.
+        let inverse = calibration
+            .correction_matrix()
+            .cast::<f64>()
+            .cholesky()?
+            .inverse();
+        let xy = inverse.fixed_rows::<2>(0);
+        let factor = (xy * xy.transpose()).cholesky()?.l();
+        let center = calibration.offset_ut.xy().cast::<f64>() / f64::from(strength_ut);
+        Some((center, factor))
+    }
+
+    fn ellipse(center: Vector2<f64>, factor: Matrix2<f64>) -> PlotPoints<'static> {
+        PlotPoints::from_iter((0..=128).map(|index| {
+            let (sin, cos) = (f64::from(index) * std::f64::consts::TAU / 128.).sin_cos();
+            let point = center + factor * Vector2::new(cos, sin);
+            [point.x, point.y]
+        }))
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        ui.label(format!(
+            "Body X forward · Body Y left · 1 unit = {:.1} µT",
+            self.strength_ut
+        ));
+        if self.samples.is_empty() {
+            ui.label("This recording has no magnetometer samples.");
+        } else if self.samples.len() < self.sample_count {
+            ui.label(format!(
+                "Showing {} of {} raw samples",
+                self.samples.len(),
+                self.sample_count
+            ));
+        }
+        Plot::new("magnetic-calibration")
+            .legend(Legend::default())
+            .data_aspect(1.)
+            .width(ui.available_width())
+            .height(370.)
+            .include_x(-1.15)
+            .include_x(1.15)
+            .include_y(-1.15)
+            .include_y(1.15)
+            .show(ui, |plot| {
+                plot.line(
+                    Line::new(
+                        "Default calibration",
+                        Self::ellipse(Vector2::zeros(), Matrix2::identity()),
+                    )
+                    .color(Color32::GRAY)
+                    .width(1.5),
+                );
+                if let Some((center, factor)) = self.calibrated_ellipse {
+                    plot.line(
+                        Line::new("Recorded calibration", Self::ellipse(center, factor))
+                            .color(Color32::LIGHT_GREEN)
+                            .style(LineStyle::dashed_dense())
+                            .width(2.),
+                    );
+                }
+                if !self.samples.is_empty() {
+                    plot.points(
+                        Points::new("Raw magnetometer", PlotPoints::Borrowed(&self.samples))
+                            .color(GPS_DOT)
+                            .radius(2.),
+                    );
+                }
+            });
     }
 }
 
@@ -255,6 +371,7 @@ enum Series {
     Attitude,
     Gyro,
     Acceleration,
+    Magnetometer,
     Gps,
     Pressure,
     Rotors,
@@ -271,6 +388,7 @@ impl Series {
             Self::Gyro => "IMU gyro (rad/s)",
             Self::Acceleration => "IMU acceleration (m/s²)",
             Self::Gps => "GPS position (m)",
+            Self::Magnetometer => "IMU magnetometer (µT)",
             Self::Pressure => "Barometer (Pa)",
             Self::Rotors => "Rotor thrust fraction",
             Self::Wind => "Wind velocity (m/s)",
@@ -304,6 +422,8 @@ impl Series {
             Self::Gyro if track == 1 => frame.imu.map(|v| vector(v.gyro_rad_s)),
             Self::Acceleration if track == 0 => frame.truth.map(|v| vector(v.imu.accel_m_s2)),
             Self::Acceleration if track == 1 => frame.imu.map(|v| vector(v.accel_m_s2)),
+            Self::Magnetometer if track == 0 => frame.truth?.imu.magnetometer_ut.map(vector),
+            Self::Magnetometer if track == 1 => frame.imu?.magnetometer_ut.map(vector),
             Self::Gps if track == 1 => frame.gps_position_m.map(vector),
             Self::Wind if track == 0 => frame.truth?.wind_velocity_m_s.map(vector),
             Self::Pressure if track == 1 => frame.pressure_pa.map(|p| [p, 0., 0., 0.]),
@@ -332,9 +452,8 @@ impl Series {
         let mut curves = Vec::new();
         for track in 0..4 {
             let label = match (self, track) {
-                (Self::Gyro | Self::Acceleration, 1) | (Self::Gps | Self::Pressure, _) => {
-                    "Measured"
-                }
+                (Self::Gyro | Self::Acceleration | Self::Magnetometer, 1)
+                | (Self::Gps | Self::Pressure, _) => "Measured",
                 (Self::Rotors, 0) => "Recorded",
                 (_, 0) => "True",
                 (_, 1) => "Estimate",
@@ -354,7 +473,9 @@ impl Series {
                         last_bucket = Some(bucket);
                     }
                     first_in_segment = false;
-                } else if !matches!(self, Self::Gps | Self::Pressure) && !first_in_segment {
+                } else if !matches!(self, Self::Gps | Self::Pressure | Self::Magnetometer)
+                    && !first_in_segment
+                {
                     samples.push(None);
                     first_in_segment = true;
                 }
@@ -395,7 +516,9 @@ impl Series {
             .show(ui, |plot| {
                 for curve in curves {
                     let points = PlotPoints::Borrowed(&curve.points);
-                    if matches!(self, Self::Gps | Self::Pressure) || curve.points.len() == 1 {
+                    if matches!(self, Self::Gps | Self::Pressure | Self::Magnetometer)
+                        || curve.points.len() == 1
+                    {
                         plot.points(
                             Points::new(&curve.name, points)
                                 .color(curve.color)
@@ -435,6 +558,7 @@ pub struct Replay {
     speed: Option<f64>,
     series: Series,
     curves: Option<(Series, Vec<Curve>)>,
+    show_compass_plot: bool,
 }
 
 impl Replay {
@@ -504,6 +628,9 @@ impl Replay {
                     }
                 }
             }
+            if self.recording.is_some() && ui.button("Mag calibration").clicked() {
+                self.show_compass_plot = true;
+            }
         });
         if let Some(status) = &self.status {
             ui.label(status);
@@ -533,6 +660,10 @@ impl Replay {
         let Some(recording) = self.recording.as_ref() else {
             return;
         };
+        egui::Window::new("Magnetometer calibration")
+            .open(&mut self.show_compass_plot)
+            .default_width(520.)
+            .show(ui.ctx(), |ui| recording.compass.show(ui));
         if let Some(warning) = &recording.warning {
             ui.label(warning);
         }
@@ -800,6 +931,7 @@ impl Replay {
                             Series::Attitude,
                             Series::Gyro,
                             Series::Acceleration,
+                            Series::Magnetometer,
                             Series::Gps,
                             Series::Pressure,
                             Series::Rotors,
@@ -835,6 +967,7 @@ mod tests {
         let truth = Truth {
             state: State::default(),
             imu: quadcopter::recording::Imu {
+                magnetometer_ut: None,
                 gyro_rad_s: Vec3::zeros(),
                 accel_m_s2: Vec3::zeros(),
             },

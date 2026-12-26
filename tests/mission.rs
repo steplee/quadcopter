@@ -22,6 +22,7 @@ fn estimate(position_m: Vec3) -> Estimate {
         gyro_bias_rad_s: Vec3::zeros(),
         accel_bias_m_s2: Vec3::zeros(),
         health: Health::Tracking,
+        magnetic_heading_aiding: false,
     }
 }
 

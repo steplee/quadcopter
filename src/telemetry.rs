@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub struct Imu {
     pub gyro_rad_s: Vec3,
     pub accel_m_s2: Vec3,
+    /// A fresh raw body-FLU magnetometer sample, in microtesla.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetometer_ut: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -40,6 +43,8 @@ pub struct Estimate {
     pub gyro_bias_rad_s: Vec3,
     pub accel_bias_m_s2: Vec3,
     pub health: Health,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub magnetic_heading_aiding: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +63,9 @@ pub struct Control {
 }
 
 pub(crate) fn valid_imu(imu: Imu) -> bool {
-    finite(&imu.gyro_rad_s) && finite(&imu.accel_m_s2)
+    finite(&imu.gyro_rad_s)
+        && finite(&imu.accel_m_s2)
+        && imu.magnetometer_ut.is_none_or(|sample| finite(&sample))
 }
 
 pub fn valid_state(state: State) -> bool {

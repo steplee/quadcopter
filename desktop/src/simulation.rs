@@ -7,15 +7,21 @@ use quadcopter::{
     geodesy::{GeographicOrigin, GeographicPoint},
     mission::{AbsolutePlan, DEFAULT_FENCE_RADIUS_M, FlightPlan, RelativePlan, default_polygon},
     mission_file,
+    recording::Writer,
     sim::ImuErrors,
 };
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::{
+    fs::File,
+    io::BufWriter,
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
 
 type RunResult = Result<(Recording, FlightSummary)>;
 
 #[derive(Default)]
 pub struct Simulation {
     settings: FlightSettings,
+    recording_path: String,
     result: Option<Receiver<RunResult>>,
     error: Option<String>,
     alternate_plan: Option<FlightPlan>,
@@ -52,6 +58,12 @@ impl Simulation {
                         summary.elapsed_s
                     )
                 };
+                let path = self.recording_path.trim();
+                let status = if path.is_empty() {
+                    status
+                } else {
+                    format!("{status} · Saved {path}")
+                };
                 Some((recording, status))
             }
             result => {
@@ -83,6 +95,7 @@ impl Simulation {
         }
         let imported = editor.model.clone();
         let settings = self.settings.clone();
+        let recording_path = self.recording_path.trim().to_owned();
         let (send, receive) = mpsc::channel();
         self.error = None;
         self.result = Some(receive);
@@ -90,11 +103,29 @@ impl Simulation {
             let result = (|| {
                 let flight = Flight::new(Scenario::Mission, project, settings)?;
                 let header = flight.header().clone();
+                let mut capture = if recording_path.is_empty() {
+                    None
+                } else {
+                    Some(Writer::new(
+                        BufWriter::new(File::create_new(&recording_path)?),
+                        &header,
+                    )?)
+                };
                 let mut frames = Vec::new();
-                let summary = flight.run(|frame| {
+                let result = flight.run(|frame| {
+                    if let Some(writer) = &mut capture {
+                        writer.write_frame(&frame)?;
+                    }
                     frames.push(frame);
                     Ok(())
-                })?;
+                });
+                if let Some(writer) = capture {
+                    let flush = writer.finish();
+                    if result.is_ok() {
+                        flush?;
+                    }
+                }
+                let summary = result?;
                 let recording = Recording::from_frames(header, frames, imported.as_ref(), None)?;
                 Ok((recording, summary))
             })();
@@ -117,6 +148,14 @@ impl Simulation {
                 ui.label("Simulating");
             }
         });
+        ui.horizontal(|ui| {
+            ui.label("Record to disk");
+            ui.add_enabled(
+                self.result.is_none(),
+                egui::TextEdit::singleline(&mut self.recording_path)
+                    .hint_text("Optional .qlog path"),
+            );
+        });
         if let Some(error) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, error);
         }
@@ -126,15 +165,11 @@ impl Simulation {
                 .id_salt("mission-settings")
                 .show(&mut panels[0], |ui| {
                     settings_section(ui, |ui| self.mission(ui));
-                    ui.add_space(10.);
-                    settings_section(ui, |ui| self.sensors(ui));
                 });
             egui::ScrollArea::vertical()
                 .id_salt("flight-settings")
                 .show(&mut panels[1], |ui| {
                     settings_section(ui, |ui| self.wind(ui));
-                    ui.add_space(10.);
-                    settings_section(ui, |ui| self.controller(ui));
                 });
         });
     }
@@ -234,7 +269,7 @@ impl Simulation {
         }
     }
 
-    fn sensors(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn sensors(&mut self, ui: &mut egui::Ui) {
         ui.heading("Sensors");
         let settings = &mut self.settings.simulation;
         ui.horizontal(|ui| {
@@ -267,6 +302,94 @@ impl Simulation {
         });
         ui.collapsing("Accelerometer (m/s²)", |ui| {
             imu_settings(ui, &mut settings.accelerometer)
+        });
+        ui.collapsing("Magnetometer (µT)", |ui| {
+            let mut enabled = settings.magnetometer.is_some();
+            if ui.checkbox(&mut enabled, "Simulate magnetometer").changed() {
+                settings.magnetometer = enabled.then(Default::default);
+            }
+            if let Some(mag) = &mut settings.magnetometer {
+                ui.label("Simulated magnetic field");
+                magnetic_field(ui, &mut mag.field);
+                number(ui, "Noise σ (µT)", &mut mag.noise_std_ut, 0.01, 0. ..=100.);
+                vector(ui, "Sensor offset (µT)", &mut mag.offset_ut, 0.1);
+                positive_vector(ui, "Sensor gain", &mut mag.gain, 0.01);
+            }
+        });
+    }
+
+    pub(crate) fn filter(&mut self, ui: &mut egui::Ui) {
+        let filter = &mut self.settings.filter;
+        settings_section(ui, |ui| {
+            ui.heading("Heading");
+            let compass = &mut filter.compass;
+            ui.checkbox(&mut compass.enabled, "Use magnetometer heading");
+            magnetic_field(ui, &mut compass.field);
+            number(
+                ui,
+                "Heading σ (°)",
+                &mut compass.heading_std_deg,
+                0.1,
+                0.1..=90.,
+            );
+            let mut calibrated = compass.calibration.is_some();
+            if ui
+                .checkbox(&mut calibrated, "Apply stored calibration")
+                .changed()
+            {
+                compass.calibration = calibrated.then(Default::default);
+            }
+            if let Some(calibration) = &mut compass.calibration {
+                vector(ui, "Offset (µT)", &mut calibration.offset_ut, 0.1);
+                positive_vector(ui, "Scale correction", &mut calibration.scale, 0.01);
+                ui.horizontal(|ui| {
+                    ui.label("Cross-axis correction");
+                    for (axis, value) in ["XY", "XZ", "YZ"]
+                        .into_iter()
+                        .zip(calibration.cross_axis.iter_mut())
+                    {
+                        ui.add(DragValue::new(value).prefix(format!("{axis} ")).speed(0.01));
+                    }
+                });
+            }
+        });
+        ui.add_space(10.);
+        settings_section(ui, |ui| {
+            ui.heading("Filter noise");
+            let mut override_noise = filter.noise.is_some();
+            if ui
+                .checkbox(
+                    &mut override_noise,
+                    "Override noise derived from simulated sensors",
+                )
+                .changed()
+            {
+                filter.noise = override_noise.then(Default::default);
+            }
+            if let Some(noise) = &mut filter.noise {
+                positive_vector(ui, "GPS σ (m)", &mut noise.gps_std_m, 0.01);
+                number(
+                    ui,
+                    "Barometric altitude σ (m)",
+                    &mut noise.baro_std_m,
+                    0.01,
+                    0.001..=1_000.,
+                );
+                number(
+                    ui,
+                    "Gyro noise density (rad/s/√Hz)",
+                    &mut noise.gyro_noise_density,
+                    0.0001,
+                    0.000001..=10.,
+                );
+                number(
+                    ui,
+                    "Acceleration noise density (m/s²/√Hz)",
+                    &mut noise.accel_noise_density,
+                    0.001,
+                    0.000001..=100.,
+                );
+            }
         });
     }
 
@@ -304,7 +427,7 @@ impl Simulation {
         );
     }
 
-    fn controller(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn controller(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("Controller");
             if ui.button("Reset gains and limits").clicked() {
@@ -312,6 +435,22 @@ impl Simulation {
             }
         });
         let settings = &mut self.settings.controller;
+        let mut limit_speed = settings.max_ground_speed_m_s.is_some();
+        if ui
+            .checkbox(&mut limit_speed, "Limit target ground speed")
+            .changed()
+        {
+            settings.max_ground_speed_m_s = limit_speed.then_some(4.);
+        }
+        if let Some(speed) = &mut settings.max_ground_speed_m_s {
+            number(
+                ui,
+                "Maximum target ground speed (m/s)",
+                speed,
+                0.1,
+                0.01..=100.,
+            );
+        }
         number(
             ui,
             "Tilt limit (°)",
@@ -556,6 +695,38 @@ fn number<T: egui::emath::Numeric>(
                 .range(range)
                 .max_decimals(5),
         );
+    });
+}
+
+fn magnetic_field(ui: &mut egui::Ui, field: &mut quadcopter::magnetometer::MagneticField) {
+    number(ui, "Strength (µT)", &mut field.strength_ut, 0.1, 1. ..=200.);
+    number(
+        ui,
+        "Declination (° east)",
+        &mut field.declination_deg,
+        0.1,
+        -180. ..=180.,
+    );
+    number(
+        ui,
+        "Inclination (° down)",
+        &mut field.inclination_deg,
+        0.1,
+        -89.9..=89.9,
+    );
+}
+
+fn positive_vector(ui: &mut egui::Ui, label: &str, values: &mut Vec3, speed: f64) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values.iter_mut()) {
+            ui.add(
+                DragValue::new(value)
+                    .prefix(format!("{axis} "))
+                    .speed(speed)
+                    .range(0.001..=1_000.),
+            );
+        }
     });
 }
 
