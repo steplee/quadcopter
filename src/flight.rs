@@ -94,7 +94,7 @@ impl Flight {
     pub fn new(scenario: Scenario, project: Project, settings: FlightSettings) -> Result<Self> {
         let FlightSettings {
             seconds,
-            simulation: config,
+            simulation: mut config,
             controller: controller_settings,
             filter,
             mission: mission_settings,
@@ -128,6 +128,17 @@ impl Flight {
         let mut header = Header::new(airframe.clone());
         header.initial_yaw_rad = Some(initial_yaw);
         header.geographic_origin = mission.as_ref().and_then(Mission::geographic_origin);
+        // A fixed date keeps geographic simulation fixtures reproducible.
+        if let Some(origin) = header.geographic_origin
+            && let Some(mag) = &mut config.magnetometer
+        {
+            let date = time::Date::from_calendar_date(2025, time::Month::January, 1)?;
+            let sample = crate::wmm::WmmSample::sample(origin, date)?;
+            if sample.valid() {
+                mag.field = sample.field();
+                header.wmm_sample = Some(sample);
+            }
+        }
         header.reference_pressure_pa = config.reference_pressure_pa;
         header.scenario = Some(scenario.name().into());
         header.filter = Some(filter);

@@ -207,6 +207,15 @@ impl Estimator {
         })
     }
 
+    pub(crate) fn set_magnetic_field(&mut self, field: crate::magnetometer::MagneticField) {
+        self.settings.compass.field = field;
+        self.last_magnetic_aid = None;
+        if let Some(startup) = &mut self.startup {
+            startup.magnetic_sum = Vec3::zeros();
+            startup.magnetic_count = 0;
+        }
+    }
+
     pub(crate) fn set_magnetic_calibration(&mut self, calibration: MagneticCalibration) {
         self.settings.compass.calibration = Some(calibration);
         self.last_magnetic_aid = None;

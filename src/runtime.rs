@@ -54,6 +54,8 @@ pub struct MissionRuntime {
     calibration: Option<Calibrator>,
     calibration_status: Option<CalibrationStatus>,
     magnetic_field_strength_ut: f32,
+    boot_wmm_sampled: bool,
+    boot_date: time::Date,
 }
 
 impl MissionRuntime {
@@ -82,8 +84,18 @@ impl MissionRuntime {
             gps_fusion_enabled: true,
             calibration: None,
             calibration_status: None,
-            magnetic_field_strength_ut: header.filter.unwrap_or_default().compass.field.strength_ut,
+            magnetic_field_strength_ut: header.wmm_sample.map_or_else(
+                || header.filter.unwrap_or_default().compass.field.strength_ut,
+                |sample| sample.field().strength_ut,
+            ),
+            boot_wmm_sampled: header.wmm_sample.is_some(),
+            boot_date: time::OffsetDateTime::now_utc().date(),
         })
+    }
+
+    /// Supply a trusted UTC date before the first GPS fix, for example from GNSS.
+    pub fn set_boot_date(&mut self, date: time::Date) {
+        self.boot_date = date;
     }
 
     pub fn status(&self) -> FlightStatus {
@@ -273,6 +285,23 @@ impl MissionRuntime {
             frame.estimator_reset = ground_contact && self.reacquire_ground;
             // Reinitialize from the new stationary location after being carried.
             self.reacquire_ground = !ground_contact;
+        }
+        if self.power == Power::Off
+            && !self.boot_wmm_sampled
+            && let Some(location) = frame.gps_geographic
+            && let Ok(sample) = crate::wmm::WmmSample::sample(location, self.boot_date)
+            && sample.valid()
+        {
+            frame.wmm_sample = Some(sample);
+        }
+        if let Some(sample) = frame.wmm_sample {
+            frame.validate(self.last_frame_us)?;
+            frame.estimator_reset |= !self.boot_wmm_sampled && self.pipeline.estimator_ready();
+            self.boot_wmm_sampled = true;
+            self.magnetic_field_strength_ut = sample.field().strength_ut;
+            if let Some(calibration) = &mut self.calibration {
+                calibration.set_field_strength(self.magnetic_field_strength_ut);
+            }
         }
         self.calibrate(frame);
         let estimate = self.pipeline.estimate(frame)?;

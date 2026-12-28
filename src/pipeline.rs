@@ -49,6 +49,9 @@ impl Pipeline {
         if let Some(filter) = header.filter {
             filter.apply(&mut settings);
         }
+        if let Some(sample) = header.wmm_sample {
+            settings.compass.field = sample.field();
+        }
         Ok(Self {
             estimator: Estimator::new(settings)?,
             landing_navigation: LandingNavigation::default(),
@@ -93,6 +96,9 @@ impl Pipeline {
                 -PRESSURE_SCALE_HEIGHT_M * ratio.ln() as f32
             }),
         };
+        if let Some(sample) = frame.wmm_sample {
+            self.estimator.set_magnetic_field(sample.field());
+        }
         if let Some(calibration) = frame.magnetic_calibration {
             self.estimator.set_magnetic_calibration(calibration);
         }

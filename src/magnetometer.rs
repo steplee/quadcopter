@@ -186,6 +186,10 @@ impl Calibrator {
         }
     }
 
+    pub fn set_field_strength(&mut self, strength_ut: f32) {
+        self.field_strength_ut = strength_ut;
+    }
+
     pub fn progress(&self) -> CalibrationStatus {
         CalibrationStatus::Collecting {
             instruction: CalibrationInstruction::RotateAllAxes,

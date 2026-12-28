@@ -41,6 +41,10 @@ pub struct Frame {
     pub estimator_reset: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magnetic_calibration: Option<MagneticCalibration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_geographic: Option<GeographicOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wmm_sample: Option<crate::wmm::WmmSample>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub geofence_landing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +104,8 @@ pub struct Header {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<FilterSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wmm_sample: Option<crate::wmm::WmmSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission: Option<MissionSettings>,
 }
 
@@ -120,6 +126,7 @@ impl Header {
             replay: None,
             controller: None,
             filter: None,
+            wmm_sample: None,
             mission: None,
         }
     }
@@ -140,6 +147,9 @@ impl Header {
                 .is_some_and(|yaw| !yaw.is_finite())
         {
             return Err("invalid reference pressure or heading".into());
+        }
+        if self.wmm_sample.is_some_and(|sample| !sample.valid()) {
+            return Err("invalid WMM header sample".into());
         }
         if let Some(origin) = self.geographic_origin {
             origin.validate()?;
@@ -185,6 +195,10 @@ impl Frame {
             return Err(format!("frame {} is out of order", self.t_us).into());
         }
         if self.imu.is_some_and(|v| !valid_imu(v))
+            || self
+                .gps_geographic
+                .is_some_and(|fix| fix.validate().is_err())
+            || self.wmm_sample.is_some_and(|sample| !sample.valid())
             || self
                 .magnetic_calibration
                 .is_some_and(|calibration| !calibration.valid())

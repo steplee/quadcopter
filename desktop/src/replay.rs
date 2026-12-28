@@ -179,7 +179,12 @@ struct CompassPlot {
 impl CompassPlot {
     fn new(header: &Header, frames: &[Frame]) -> Self {
         let compass = header.filter.unwrap_or_default().compass;
-        let strength_ut = compass.field.strength_ut;
+        let strength_ut = frames
+            .iter()
+            .rev()
+            .find_map(|frame| frame.wmm_sample)
+            .or(header.wmm_sample)
+            .map_or(compass.field.strength_ut, |sample| sample.enu_ut.norm());
         let calibration = frames
             .iter()
             .rev()

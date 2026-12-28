@@ -770,3 +770,33 @@ fn calibration_failure_reports_a_timeout_to_the_issuer() {
         ReceiptStatus::Finished(CommandOutcome::Rejected(Rejection::CalibrationTimedOut))
     );
 }
+
+#[test]
+fn first_geographic_fix_records_wmm_for_replay() {
+    let header = mission_header();
+    let mut runtime = MissionRuntime::new(&header).unwrap();
+    runtime.set_boot_date(quadcopter::wmm::Date::from_ordinal_date(2026, 1).unwrap());
+    let mut first = stationary_frame(0);
+    first.gps_geographic = Some(quadcopter::geodesy::GeographicOrigin {
+        latitude_deg: -77.102876,
+        longitude_deg: 39.01,
+        altitude_m: 0.,
+    });
+    runtime.step(&mut first, true).unwrap();
+    let sample = first.wmm_sample.unwrap();
+    assert_eq!(Some(sample.location), first.gps_geographic);
+    let mut later = stationary_frame(10_000);
+    later.gps_geographic = first.gps_geographic;
+    runtime.step(&mut later, true).unwrap();
+    assert!(later.wmm_sample.is_none());
+
+    let mut bytes = Vec::new();
+    let mut writer = quadcopter::recording::Writer::new(&mut bytes, &header).unwrap();
+    writer.write_frame(&first).unwrap();
+    writer.finish().unwrap();
+    let mut reader = quadcopter::recording::Reader::new(bytes.as_slice()).unwrap();
+    assert_eq!(
+        reader.next_frame().unwrap().unwrap().wmm_sample,
+        Some(sample)
+    );
+}

@@ -119,3 +119,9 @@ A new flight runtime starts **Off**. Use the launch epoch advertised in its late
 Touchdown ends the current flight and latches the motors off. Leaving the ground-contact state or receiving fresh sensor readings does not clear that latch. The next flight requires a new launch epoch, so delayed packets from a previous epoch cannot restart the motors. A new launch restarts the mission from the first waypoint. On relaunch, relative legs and their radius rebase to the new takeoff fix. Absolute waypoints and polygon boundaries stay fixed.
 
 At the hardware boundary, pass the host's arming permission combined with `!output.motors_inhibited` to `Pwm::pulse_widths_us` so an Off state uses disarmed pulse widths. The simulator's **Run mission** action authorizes one local launch. It stops after touchdown without requesting another.
+
+### World Magnetic Model
+
+Supply the boot GPS fix as `Frame.gps_geographic` (WGS84 latitude and longitude with ellipsoid height in metres) alongside `gps_position_m`, which remains the local position input. The runtime samples WMM at the first usable geographic fix while off. It uses the host's boot UTC date by default. Call `MissionRuntime::set_boot_date` before the fix to supply a trusted GNSS date. If a fix or a supported date is unavailable, the configured field remains in use. Geographic simulations use their origin and 2025-01-01 so repeated runs are deterministic.
+
+The binary log preserves the location, UTC days since 1970-01-01, and ENU microtesla vector in `wmm_sample`. Live runs write it on the bootstrapping frame. Geographic simulations store it in the header. Replay consumes the stored field and never consults the current date. [NOAA World Magnetic Model](https://www.ncei.noaa.gov/products/world-magnetic-model)

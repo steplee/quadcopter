@@ -16,6 +16,7 @@ pub mod runtime;
 pub mod sim;
 pub mod telemetry;
 pub mod wind;
+pub mod wmm;
 
 pub use nalgebra::{Matrix3, UnitQuaternion, Vector3};
 pub type Vec3 = Vector3<f32>;
